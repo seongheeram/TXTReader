@@ -1,6 +1,7 @@
 package com.hiram.txtreader;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Color;
@@ -15,18 +16,25 @@ import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.content.Context;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
+import java.io.File;
+import java.io.FileOutputStream;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.PopupMenu;
 import android.text.Selection;
+import android.text.TextPaint;
 import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.style.BackgroundColorSpan;
-import android.widget.Spinner;
-import android.widget.ArrayAdapter;
-import android.widget.AdapterView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -36,6 +44,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity implements TextToSpeech.OnInitListener {
@@ -44,8 +53,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final ArrayList<String> chunks = new ArrayList<>();
     private final ArrayList<Integer> chunkStarts = new ArrayList<>();
     private TextToSpeech tts;
-    private TextView title, progress, body, speedLabel, locationLabel, timerLabel;
-    private Spinner timerSpinner;
+    // Absolute UTF-16 character offsets for pages, computed from the visible TextView dimensions.
+    private final ArrayList<Integer> pageStarts = new ArrayList<>();
+    private int currentPage = 0;
+    private TextView pageLabel;
+    private EditText searchInput;
+    private String searchTerm = "";
+    private int searchMatchStart = -1;
+    private int searchMatchEnd = -1;
+    private int searchResultIndex = 0;
+    private int searchResultCount = 0;
+    private TextView searchStatus;
+    private String currentFileKey = "";
+    private boolean paginationPending = false;
+    private TextView title, progress, body, speedLabel, locationLabel;
+    private Button timerButton;
     private SpannableString displayedText;
     private BackgroundColorSpan readingHighlight;
     private int highlightStart = -1, highlightEnd = -1;
@@ -86,9 +108,18 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         getWindow().setStatusBarColor(Color.rgb(19, 36, 58));
         getWindow().setNavigationBarColor(Color.rgb(19, 36, 58));
         buildUi();
+        timerMode = getPreferences(0).getInt("timer_mode", 3);
+        if (timerMode < 0 || timerMode > 3) timerMode = 3;
+        resetTimer();
         tts = new TextToSpeech(this, this);
-        String uri = getPreferences(0).getString("uri", null);
-        if (uri != null) loadFile(Uri.parse(uri), false);
+        // ACTION_GET_CONTENT grants only temporary access. Reopen the private snapshot
+        // so the last book and its reading position survive process restarts.
+        File lastBook = new File(getFilesDir(), "last_opened.txt");
+        if (lastBook.isFile()) loadFile(Uri.fromFile(lastBook), false);
+        else {
+            String legacyUri = getPreferences(0).getString("uri", null);
+            if (legacyUri != null) loadFile(Uri.parse(legacyUri), false);
+        }
     }
 
     private TextView label(String text, int sp, int color) {
@@ -106,17 +137,38 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18),dp(18),dp(18),dp(12)); root.setBackgroundColor(Color.rgb(247,249,252));
         setContentView(root);
+        // Compact overflow menu: only Open and Find, as requested.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header);
         TextView heading = label("TXT 낭독기", 27, Color.rgb(25,44,70));
-        heading.setTypeface(null, Typeface.BOLD); root.addView(heading);
+        heading.setTypeface(null, Typeface.BOLD);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        Button menuButton = button("⋮");
+        menuButton.setContentDescription("더보기 메뉴");
+        menuButton.setTextSize(25);
+        header.addView(menuButton, new LinearLayout.LayoutParams(dp(56),dp(54)));
+        menuButton.setOnClickListener(v -> {
+            PopupMenu menu = new PopupMenu(this, menuButton);
+            menu.getMenu().add(0, 1, 0, "열기");
+            menu.getMenu().add(0, 2, 1, "찾기");
+            menu.setOnMenuItemClickListener(item -> {
+                if (item.getItemId() == 1) { pickFile(); return true; }
+                if (item.getItemId() == 2) { showFindDialog(); return true; }
+                return false;
+            });
+            menu.show();
+        });
         title = label(fileName, 15, Color.DKGRAY); root.addView(title);
-        Button open = button("TXT 파일 불러오기"); root.addView(open);
-        open.setOnClickListener(v -> pickFile());
         progress = label("TXT 파일을 선택하면 읽기를 시작할 수 있습니다.", 13, Color.GRAY); root.addView(progress);
         LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL);
         root.addView(actions);
-        playButton = button("▶ 재생"); actions.addView(playButton, new LinearLayout.LayoutParams(0,dp(56),1));
-        Button restart = button("↺ 처음부터"); actions.addView(restart, new LinearLayout.LayoutParams(0,dp(56),1));
+        playButton = button("▶ 재생"); actions.addView(playButton, new LinearLayout.LayoutParams(0,dp(58),1));
+        timerButton = button("⏱ 계속 재생"); actions.addView(timerButton, new LinearLayout.LayoutParams(0,dp(58),1));
         playButton.setOnClickListener(v -> { if (reading) pause(); else play(); });
+        timerButton.setOnClickListener(v -> chooseTimer());
+        Button restart = button("↺ 처음부터"); root.addView(restart);
         restart.setOnClickListener(v -> { if (fullText.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; } setStartPosition(0, true); play(); });
         locationLabel = label("시작 위치: 0%", 14, Color.rgb(25,44,70)); root.addView(locationLabel);
         locationSeek = new SeekBar(this); locationSeek.setMax(1000); root.addView(locationSeek);
@@ -137,7 +189,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             if (fullText.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; }
             int selected = Selection.getSelectionStart(body.getText());
             if (selected < 0) { toast("아래 본문을 길게 눌러 읽기 시작할 문장을 선택해 주세요."); return; }
-            setStartPosition(selected, true);
+            setStartPosition(pageStarts.isEmpty() ? selected : pageStarts.get(currentPage) + selected, true);
         });
         TextView instruction = label("본문을 길게 눌러 문장을 선택하거나, 위 슬라이더로 시작 위치를 지정하세요.", 12, Color.GRAY);
         root.addView(instruction);
@@ -152,26 +204,17 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             public void onStartTrackingTouch(SeekBar s) {}
             public void onStopTrackingTouch(SeekBar s) { if (reading) { stopCurrent(); play(); } }
         });
-        TextView timerHeading = label("취침 타이머", 15, Color.rgb(25,44,70));
-        timerHeading.setTypeface(null, Typeface.BOLD);
-        root.addView(timerHeading);
-        timerSpinner = new Spinner(this);
-        String[] choices = {"30분 후 정지", "1시간 후 정지", "1시간 30분 후 정지", "계속 재생"};
-        ArrayAdapter<String> timerAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, choices);
-        timerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        timerSpinner.setAdapter(timerAdapter);
-        root.addView(timerSpinner);
-        timerLabel = label("시간 제한 없이 재생", 13, Color.DKGRAY);
-        root.addView(timerLabel);
-        timerSpinner.setSelection(3);
-        timerSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                timerMode = pos;
-                resetTimer();
-                updateTimerLabel(remainingMs);
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        // Search input and status are kept in memory but displayed only when ⋮ → 찾기 opens.
+        searchInput = new EditText(this);
+        searchInput.setSingleLine(true);
+        searchInput.setTextSize(16);
+        searchInput.setHint("단어 또는 문장 검색");
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) { findSearch(false); return true; }
+            return false;
         });
+        searchStatus = label("검색어를 입력하면 해당 페이지로 이동합니다.",12,Color.GRAY);
         TextView sub = label("텍스트 미리보기 · 읽는 문장 자동 표시",17,Color.rgb(25,44,70)); sub.setTypeface(null,Typeface.BOLD);
         root.addView(sub);
         contentScroll = new ScrollView(this);
@@ -180,23 +223,186 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         body.setTextIsSelectable(true); body.setPadding(dp(16),dp(16),dp(16),dp(16));
         contentScroll.addView(body);
         root.addView(contentScroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout paging = new LinearLayout(this);
+        paging.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(paging);
+        Button previous = button("◀ 이전");
+        paging.addView(previous, new LinearLayout.LayoutParams(0,dp(48),1));
+        pageLabel = label("1 / 1 페이지",14,Color.rgb(25,44,70));
+        pageLabel.setGravity(Gravity.CENTER);
+        paging.addView(pageLabel,new LinearLayout.LayoutParams(0,dp(48),1));
+        Button next = button("다음 ▶");
+        paging.addView(next,new LinearLayout.LayoutParams(0,dp(48),1));
+        previous.setOnClickListener(v -> showPage(currentPage-1));
+        next.setOnClickListener(v -> showPage(currentPage+1));
+        // Wait until the screen has its real dimensions before calculating page boundaries.
+        contentScroll.post(() -> rebuildPages(characterOffset));
     }
 
+    private void showFindDialog() {
+        if (fullText.isEmpty()) { toast("TXT 파일을 먼저 열어 주세요."); return; }
+        // A fresh input is used for each dialog so it never retains a previous parent.
+        final EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setTextSize(16);
+        input.setHint("단어 또는 문장");
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        input.setText(searchInput.getText());
+        input.setSelectAllOnFocus(true);
+        LinearLayout area = new LinearLayout(this);
+        area.setOrientation(LinearLayout.VERTICAL);
+        area.setPadding(dp(20),dp(8),dp(20),0);
+        area.addView(input);
+        TextView info = label(searchStatus.getText().toString(),12,Color.GRAY);
+        area.addView(info);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("찾기")
+                .setView(area)
+                .setPositiveButton("검색",null)
+                .setNeutralButton("다음 결과",null)
+                .setNegativeButton("닫기",(d,w) -> {})
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                searchInput.setText(input.getText());
+                findSearch(false);
+                info.setText(searchStatus.getText());
+            });
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                searchInput.setText(input.getText());
+                findSearch(true);
+                info.setText(searchStatus.getText());
+            });
+        });
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                searchInput.setText(input.getText());
+                findSearch(false);
+                info.setText(searchStatus.getText());
+                return true;
+            }
+            return false;
+        });
+        dialog.show();
+    }
+
+    private void findSearch(boolean next) {
+        if (fullText.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; }
+        String query = searchInput.getText().toString().trim();
+        if (query.isEmpty()) { toast("검색할 단어나 문장을 입력해 주세요."); return; }
+        boolean sameQuery = query.equalsIgnoreCase(searchTerm);
+        if (!sameQuery) {
+            searchTerm = query;
+            searchResultCount = countSearchMatches(query);
+            searchMatchStart = -1;
+            searchMatchEnd = -1;
+        }
+        if (searchResultCount == 0) {
+            searchStatus.setText("검색 결과가 없습니다: " + query);
+            toast("검색 결과가 없습니다.");
+            return;
+        }
+        // Fresh search starts at the first match. Next result wraps around at EOF.
+        int from = next && sameQuery && searchMatchStart >= 0 ? searchMatchStart + Math.max(1,query.length()) : 0;
+        int match = findFrom(query,from);
+        if (match < 0 && from > 0) match = findFrom(query,0);
+        if (match < 0) { searchStatus.setText("검색 결과가 없습니다."); return; }
+        searchMatchStart = match;
+        searchMatchEnd = match + query.length();
+        searchResultIndex = 1;
+        int cursor=0;
+        while (cursor<match) {
+            int found=findFrom(query,cursor);
+            if (found<0 || found>=match) break;
+            searchResultIndex++;
+            cursor=found+Math.max(1,query.length());
+        }
+        // Jumping also changes the spoken bookmark, so Play starts at the found text.
+        setStartPosition(match,true);
+        searchStatus.setText(String.format(Locale.KOREA,"검색 결과 %d / %d · %d페이지 · 이 위치부터 재생 가능",
+                searchResultIndex,searchResultCount,currentPage+1));
+        // Make the matched word visually distinct from the current spoken sentence.
+        showSearchHighlight();
+        searchInput.clearFocus();
+        InputMethodManager keyboard=(InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (keyboard!=null) keyboard.hideSoftInputFromWindow(searchInput.getWindowToken(),0);
+    }
+    private int findFrom(String query,int start) {
+        int until=fullText.length()-query.length();
+        for(int i=Math.max(0,start);i<=until;i++)
+            if (fullText.regionMatches(true,i,query,0,query.length())) return i;
+        return -1;
+    }
+    private int countSearchMatches(String query) {
+        int count=0,from=0;
+        while (from<fullText.length()) {
+            int found=findFrom(query,from);
+            if(found<0) break;
+            count++;
+            from=found+Math.max(1,query.length());
+        }
+        return count;
+    }
+    private void showSearchHighlight() {
+        if (searchMatchStart<0 || pageStarts.isEmpty() || !(body.getText() instanceof Spannable)) return;
+        int pageStart=pageStarts.get(currentPage);
+        int pageEnd=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
+        int start=Math.max(searchMatchStart,pageStart)-pageStart;
+        int end=Math.min(searchMatchEnd,pageEnd)-pageStart;
+        if (start<end && end<=body.length()) {
+            ((Spannable)body.getText()).setSpan(
+                    new BackgroundColorSpan(Color.rgb(159,221,255)),start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            final int at=start;
+            body.post(() -> {
+                if(body.getLayout()!=null) {
+                    int line=body.getLayout().getLineForOffset(Math.min(at,body.length()));
+                    contentScroll.smoothScrollTo(0,Math.max(0,body.getLayout().getLineTop(line)-dp(24)));
+                }
+            });
+        }
+    }
     private void pickFile() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        try { startActivityForResult(intent,PICK_TXT); }
-        catch (ActivityNotFoundException e) { toast("파일 선택 앱을 찾을 수 없습니다."); }
+        // Explicit chooser lists installed activities that support returning a file URI.
+        // An arbitrary file-manager app cannot appear unless it implements GET_CONTENT.
+        Intent content = new Intent(Intent.ACTION_GET_CONTENT);
+        content.addCategory(Intent.CATEGORY_OPENABLE);
+        content.setType("text/plain");
+        content.putExtra(Intent.EXTRA_MIME_TYPES,
+                new String[]{"text/plain", "application/octet-stream", "*/*"});
+        content.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent chooser = Intent.createChooser(content, "TXT 파일을 열 탐색기 선택");
+        chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivityForResult(chooser, PICK_TXT); }
+        catch (ActivityNotFoundException e) {
+            // SAF documents UI fallback for devices without an appropriate GET_CONTENT handler.
+            Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            fallback.addCategory(Intent.CATEGORY_OPENABLE);
+            fallback.setType("*/*");
+            fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try { startActivityForResult(fallback, PICK_TXT); }
+            catch (ActivityNotFoundException ignored) { toast("파일을 선택할 앱이 없습니다."); }
+        }
     }
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
         if (requestCode != PICK_TXT || resultCode != RESULT_OK || data == null) return;
-        Uri uri = data.getData(); if (uri == null) return;
-        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-        catch (SecurityException ignored) {}
+        Uri uri = data.getData();
+        if (uri == null) { toast("파일이 선택되지 않았습니다."); return; }
         loadFile(uri,true);
+    }
+    private String getDisplayName(Uri uri) {
+        if ("content".equals(uri.getScheme())) {
+            try (Cursor cursor = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    String name = cursor.getString(0);
+                    if (name != null && !name.isEmpty()) return name;
+                }
+            } catch (Exception ignored) {}
+        }
+        String segment = uri.getLastPathSegment();
+        return segment == null || segment.isEmpty() ? "선택한 TXT" : segment;
     }
     private void loadFile(Uri uri,boolean save) {
         try {
@@ -215,16 +421,33 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             if (decoded.trim().isEmpty()) throw new Exception("비어 있는 파일입니다.");
             stopCurrent();
             fullText = decoded; chunks.clear(); chunkStarts.clear(); splitText(fullText);
-            characterOffset = save ? 0 : Math.max(0, Math.min(getPreferences(0).getInt("offset",0), fullText.length()));
+            searchTerm = ""; searchMatchStart = -1; searchMatchEnd = -1;
+            searchResultCount = 0; searchResultIndex = 0;
+            if (searchInput != null) searchInput.setText("");
+            if (searchStatus != null) searchStatus.setText("검색어를 입력하면 해당 페이지로 이동합니다.");
+            String sourceId = save ? uri.toString() :
+                    getPreferences(0).getString("source_uri",uri.toString());
+            currentFileKey = "position_" + sourceId.hashCode();
+            // A never-opened TXT begins at its first character; each prior TXT has a bookmark.
+            characterOffset = Math.max(0, Math.min(getPreferences(0).getInt(currentFileKey,0), fullText.length()));
             updateIndexFromOffset();
-            fileName = uri.getLastPathSegment();
-            if (fileName == null) fileName="선택한 TXT";
-            title.setText(fileName); displayedText = new SpannableString(fullText);
+            fileName = save ? getDisplayName(uri) :
+                    getPreferences(0).getString("last_file_name",getDisplayName(uri));
+            title.setText(fileName);
             readingHighlight = null; highlightStart = -1; highlightEnd = -1;
-            body.setText(displayedText, TextView.BufferType.SPANNABLE);
             resetTimer();
-            contentScroll.scrollTo(0,0);
-            if (save) getPreferences(0).edit().putString("uri",uri.toString()).putInt("offset",0).apply();
+            if (save) {
+                // GET_CONTENT read permissions expire. Keep a private snapshot for reopening.
+                try (FileOutputStream cache = new FileOutputStream(new File(getFilesDir(), "last_opened.txt"))) {
+                    cache.write(raw);
+                }
+                getPreferences(0).edit()
+                        .putString("source_uri",sourceId)
+                        .putString("last_file_name",fileName)
+                        .putString("uri",Uri.fromFile(new File(getFilesDir(),"last_opened.txt")).toString())
+                        .apply();
+            }
+            rebuildPages(characterOffset);
             updateStatus();
         } catch (Exception e) { toast("불러오기 실패: " + e.getMessage()); }
     }
@@ -281,6 +504,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     int offset = utteranceBaseOffset + start;
                     if (offset >= 0 && offset < fullText.length()) {
                         characterOffset = offset;
+                        savePosition();
                         highlightCurrentSentence(offset);
                         updateStatus();
                     }
@@ -316,6 +540,19 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         try { return new int[]{Integer.parseInt(values[0]), Integer.parseInt(values[1])}; }
         catch (NumberFormatException e) { return null; }
     }
+    private void chooseTimer() {
+        String[] choices = {"30분", "1시간", "1시간 30분", "계속 재생"};
+        new AlertDialog.Builder(this)
+            .setTitle("취침 타이머")
+            .setSingleChoiceItems(choices, timerMode, (dialog, which) -> {
+                timerMode = which;
+                getPreferences(0).edit().putInt("timer_mode", timerMode).apply();
+                resetTimer();
+                dialog.dismiss();
+            })
+            .setNegativeButton("취소", null)
+            .show();
+    }
     private long timerDurationMs() {
         switch(timerMode) {
             case 0: return 30L * 60_000L;
@@ -343,52 +580,129 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
     private void updateTimerLabel(long left) {
-        if (timerLabel == null) return;
-        if (timerMode == 3) {timerLabel.setText("시간 제한 없이 재생"); return;}
-        long secs = Math.max(0, left) / 1000;
-        timerLabel.setText(String.format(Locale.KOREA,"남은 시간 %02d:%02d:%02d%s",
-            secs/3600, (secs/60)%60, secs%60, reading ? " · 작동 중" : " · 일시정지"));
+        if (timerButton == null) return;
+        if (timerMode == 3) {timerButton.setText("⏱ 계속 재생"); return;}
+        long actualLeft = left;
+        if (reading && remainingMs >= 0 && timerMode != 3)
+            actualLeft = Math.max(0, remainingMs - (SystemClock.elapsedRealtime() - startedAtMs));
+        // Round up so the initial timer displays 30:00 rather than 29:59.
+        long secs = (Math.max(0, actualLeft) + 999) / 1000;
+        timerButton.setText(String.format(Locale.KOREA,"⏱ %02d:%02d:%02d",secs/3600,(secs/60)%60,secs%60));
     }
     private void clearHighlight() {
         if (body == null || readingHighlight == null || !(body.getText() instanceof Spannable)) return;
         ((Spannable)body.getText()).removeSpan(readingHighlight);
         readingHighlight = null; highlightStart = -1; highlightEnd = -1;
     }
+
+    // Pagination uses actual rendered font measurements rather than an arbitrary character count.
+    // A page corresponds to the number of full text lines that fit inside the reader viewport.
+    private void rebuildPages(int desiredOffset) {
+        if (body == null || contentScroll == null || pageLabel == null) return;
+        int viewportWidth = contentScroll.getWidth() - body.getPaddingLeft() - body.getPaddingRight();
+        int viewportHeight = contentScroll.getHeight() - body.getPaddingTop() - body.getPaddingBottom();
+        if (viewportWidth <= dp(40) || viewportHeight <= dp(40)) {
+            if (!paginationPending) {
+                paginationPending = true;
+                contentScroll.post(() -> { paginationPending = false; rebuildPages(desiredOffset); });
+            }
+            return;
+        }
+        pageStarts.clear(); pageStarts.add(0);
+        if (!fullText.isEmpty()) {
+            TextPaint paint = body.getPaint();
+            android.graphics.Paint.FontMetricsInt fm = paint.getFontMetricsInt();
+            int lineHeight = Math.max(1, (fm.descent - fm.ascent) + dp(3));
+            int maxLines = Math.max(1, viewportHeight / lineHeight);
+            int pos = 0, lines = 0, length = fullText.length();
+            while (pos < length) {
+                int lineEnd = pos;
+                while (lineEnd < length && fullText.charAt(lineEnd) != '\n') lineEnd++;
+                if (lineEnd == pos) {
+                    pos = Math.min(length, pos+1);
+                } else {
+                    int amount = paint.breakText(fullText, pos, lineEnd, true, viewportWidth, null);
+                    if (amount <= 0) amount = 1;
+                    int next = Math.min(lineEnd, pos+amount);
+                    // Avoid splitting surrogate pairs when possible.
+                    if (next < length && next > pos && Character.isHighSurrogate(fullText.charAt(next-1)) && Character.isLowSurrogate(fullText.charAt(next))) next--;
+                    if (next <= pos) next = Math.min(length, pos+amount);
+                    pos = next;
+                    if (pos == lineEnd && pos < length && fullText.charAt(pos) == '\n') pos++;
+                }
+                lines++;
+                if (lines >= maxLines && pos < length) {
+                    pageStarts.add(pos); lines = 0;
+                }
+            }
+        }
+        currentPage = pageForOffset(Math.min(Math.max(0,desiredOffset),fullText.length()));
+        renderPage();
+    }
+    private int pageForOffset(int offset) {
+        int lo=0, hi=pageStarts.size()-1;
+        while (lo<=hi) {
+            int mid=(lo+hi)>>>1;
+            if (pageStarts.get(mid)<=offset) lo=mid+1; else hi=mid-1;
+        }
+        return Math.max(0,hi);
+    }
+    private void showPage(int page) {
+        if (pageStarts.isEmpty() || page<0 || page>=pageStarts.size()) return;
+        currentPage=page;
+        renderPage();
+        // Turning a page is for browsing; it does NOT silently jump the audio bookmark.
+    }
+    private void renderPage() {
+        if (pageStarts.isEmpty()) pageStarts.add(0);
+        currentPage=Math.max(0,Math.min(currentPage,pageStarts.size()-1));
+        int start=pageStarts.get(currentPage);
+        int end=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
+        clearHighlight();
+        displayedText=new SpannableString(fullText.substring(start,end));
+        body.setText(displayedText,TextView.BufferType.SPANNABLE);
+        pageLabel.setText(String.format(Locale.KOREA,"%d / %d 페이지",currentPage+1,pageStarts.size()));
+        contentScroll.scrollTo(0,0);
+        if (!fullText.isEmpty() && characterOffset>=start && characterOffset<end)
+            applyHighlight(characterOffset);
+        showSearchHighlight();
+    }
     private void highlightCurrentSentence(int offset) {
-        if (body == null || fullText.isEmpty()) return;
+        if (body == null || fullText.isEmpty() || pageStarts.isEmpty()) return;
         offset = Math.min(Math.max(offset, 0), fullText.length()-1);
-        int start=offset, end=offset;
-        // Highlight the sentence bounded by punctuation or a line break.
-        while(start > 0 && !isSentenceBreak(fullText.charAt(start-1))) start--;
-        while(end < fullText.length() && !isSentenceBreak(fullText.charAt(end))) end++;
-        while(start < end && Character.isWhitespace(fullText.charAt(start))) start++;
-        if (end < fullText.length() && fullText.charAt(end) != '\n') end++;
-        if (start >= end) return;
-        if (highlightStart == start && highlightEnd == end) return;
+        int page=pageForOffset(offset);
+        if (page!=currentPage) { currentPage=page; renderPage(); }
+        else applyHighlight(offset);
+    }
+    private void applyHighlight(int offset) {
+        if (pageStarts.isEmpty() || fullText.isEmpty()) return;
+        int absoluteStart=offset, absoluteEnd=offset;
+        while(absoluteStart>0 && !isSentenceBreak(fullText.charAt(absoluteStart-1))) absoluteStart--;
+        while(absoluteEnd<fullText.length() && !isSentenceBreak(fullText.charAt(absoluteEnd))) absoluteEnd++;
+        while(absoluteStart<absoluteEnd && Character.isWhitespace(fullText.charAt(absoluteStart))) absoluteStart++;
+        if (absoluteEnd<fullText.length() && fullText.charAt(absoluteEnd)!='\n') absoluteEnd++;
+        int pageStart=pageStarts.get(currentPage);
+        int pageEnd=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
+        int start=Math.max(0,absoluteStart-pageStart);
+        int end=Math.min(pageEnd,absoluteEnd)-pageStart;
+        if (start>=end || end>body.length()) return;
+        if (highlightStart==start && highlightEnd==end) return;
         clearHighlight();
         if (!(body.getText() instanceof Spannable)) return;
         readingHighlight = new BackgroundColorSpan(Color.rgb(255,235,130));
         ((Spannable)body.getText()).setSpan(readingHighlight,start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-        highlightStart=start; highlightEnd=end;
-        int target = start;
-        contentScroll.post(() -> {
-            if (body.getLayout() == null) return;
-            int line = body.getLayout().getLineForOffset(Math.min(target, body.length()));
-            int y = body.getLayout().getLineTop(line);
-            int viewport = contentScroll.getHeight();
-            // Keep the active sentence in the upper third of the visible text.
-            int destination = Math.max(0, y - viewport / 3);
-            if (Math.abs(contentScroll.getScrollY() - destination) > dp(28))
-                contentScroll.smoothScrollTo(0, destination);
-        });
+        highlightStart=start;highlightEnd=end;
     }
     private boolean isSentenceBreak(char c) {
         return c == '\n' || c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？';
     }
     private void play() {
-        if(chunks.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; }
+        if(chunks.isEmpty()) { pickFile(); return; }
         if(!ready) { toast("음성 엔진을 준비 중입니다."); return; }
-        if(index>=chunks.size()) { index=0; characterOffset=0; }
+        if(index>=chunks.size()) {
+            index=0; characterOffset=0; savePosition();
+            if (!pageStarts.isEmpty()) { currentPage=0; renderPage(); }
+        }
         if (timerMode != 3 && remainingMs <= 0) resetTimer();
         reading=true;
         startedAtMs = SystemClock.elapsedRealtime();
@@ -418,13 +732,17 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private void stopCurrent() {
         settleTimer();
         generation++; reading=false;
-        clearHighlight();
+        if (!fullText.isEmpty() && characterOffset < fullText.length())
+            highlightCurrentSentence(characterOffset);
         updateTimerLabel(remainingMs);
         if(tts!=null) tts.stop();
         if(playButton!=null) playButton.setText("▶ 재생");
         savePosition();
     }
-    private void savePosition() { getPreferences(0).edit().putInt("offset",characterOffset).apply(); }
+    private void savePosition() {
+        if (!currentFileKey.isEmpty())
+            getPreferences(0).edit().putInt(currentFileKey,characterOffset).apply();
+    }
     private void updateIndexFromOffset() {
         index = 0;
         if (chunks.isEmpty()) return;
@@ -440,9 +758,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         updateIndexFromOffset();
         savePosition();
         updateStatus();
-        if (scrollToPosition && body.getLayout() != null && characterOffset < fullText.length()) {
-            int line = body.getLayout().getLineForOffset(characterOffset);
-            contentScroll.post(() -> contentScroll.smoothScrollTo(0, Math.max(0, body.getLayout().getLineTop(line) - dp(36))));
+        if (scrollToPosition && !pageStarts.isEmpty()) {
+            currentPage=pageForOffset(characterOffset);
+            renderPage();
         }
     }
     private void updateStatus() {
