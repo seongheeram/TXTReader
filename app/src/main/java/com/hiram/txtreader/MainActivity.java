@@ -134,21 +134,26 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         b.setTextSize(15); return b;
     }
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18),dp(18),dp(18),dp(12)); root.setBackgroundColor(Color.rgb(247,249,252));
+        final int ink = Color.rgb(29, 43, 63);
+        final int pale = Color.rgb(248, 249, 251);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(14), dp(10), dp(14), dp(12));
+        root.setBackgroundColor(pale);
         setContentView(root);
-        // Compact overflow menu: only Open and Find, as requested.
+
+        // Requested reader-first layout: small header, full-height book, 2 bottom buttons.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(header);
-        TextView heading = label("TXT 낭독기", 27, Color.rgb(25,44,70));
+        root.addView(header, new LinearLayout.LayoutParams(-1, dp(52)));
+        TextView heading = label("TXT 낭독기", 23, ink);
         heading.setTypeface(null, Typeface.BOLD);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
         Button menuButton = button("⋮");
-        menuButton.setContentDescription("더보기 메뉴");
         menuButton.setTextSize(25);
-        header.addView(menuButton, new LinearLayout.LayoutParams(dp(56),dp(54)));
+        menuButton.setContentDescription("열기 또는 찾기");
+        header.addView(menuButton, new LinearLayout.LayoutParams(dp(49), dp(48)));
         menuButton.setOnClickListener(v -> {
             PopupMenu menu = new PopupMenu(this, menuButton);
             menu.getMenu().add(0, 1, 0, "열기");
@@ -160,82 +165,68 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             });
             menu.show();
         });
-        title = label(fileName, 15, Color.DKGRAY); root.addView(title);
-        progress = label("TXT 파일을 선택하면 읽기를 시작할 수 있습니다.", 13, Color.GRAY); root.addView(progress);
-        LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(actions);
-        playButton = button("▶ 재생"); actions.addView(playButton, new LinearLayout.LayoutParams(0,dp(58),1));
-        timerButton = button("⏱ 계속 재생"); actions.addView(timerButton, new LinearLayout.LayoutParams(0,dp(58),1));
-        playButton.setOnClickListener(v -> { if (reading) pause(); else play(); });
-        timerButton.setOnClickListener(v -> chooseTimer());
-        Button restart = button("↺ 처음부터"); root.addView(restart);
-        restart.setOnClickListener(v -> { if (fullText.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; } setStartPosition(0, true); play(); });
-        locationLabel = label("시작 위치: 0%", 14, Color.rgb(25,44,70)); root.addView(locationLabel);
-        locationSeek = new SeekBar(this); locationSeek.setMax(1000); root.addView(locationSeek);
-        locationSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int value, boolean fromUser) {
-                if (fromUser && !fullText.isEmpty()) {
-                    locationLabel.setText(String.format(Locale.KOREA, "시작 위치: %.1f%%", value / 10f));
-                }
-            }
-            public void onStartTrackingTouch(SeekBar s) { movingLocation = true; }
-            public void onStopTrackingTouch(SeekBar s) {
-                movingLocation = false;
-                if (!fullText.isEmpty()) setStartPosition((int)((long)s.getProgress() * fullText.length() / 1000), true);
-            }
-        });
-        Button selectStart = button("선택한 문장부터 읽기"); root.addView(selectStart);
-        selectStart.setOnClickListener(v -> {
-            if (fullText.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; }
-            int selected = Selection.getSelectionStart(body.getText());
-            if (selected < 0) { toast("아래 본문을 길게 눌러 읽기 시작할 문장을 선택해 주세요."); return; }
-            setStartPosition(pageStarts.isEmpty() ? selected : pageStarts.get(currentPage) + selected, true);
-        });
-        TextView instruction = label("본문을 길게 눌러 문장을 선택하거나, 위 슬라이더로 시작 위치를 지정하세요.", 12, Color.GRAY);
-        root.addView(instruction);
-        speedLabel = label("읽기 속도: 1.0배",14, Color.rgb(25,44,70)); root.addView(speedLabel);
-        SeekBar seek = new SeekBar(this); seek.setMax(150); seek.setProgress(50); root.addView(seek);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s,int value,boolean fromUser) {
-                speed = 0.5f + value / 100f;
-                speedLabel.setText(String.format(Locale.KOREA,"읽기 속도: %.1f배",speed));
-                if (tts != null && ready) tts.setSpeechRate(speed);
-            }
-            public void onStartTrackingTouch(SeekBar s) {}
-            public void onStopTrackingTouch(SeekBar s) { if (reading) { stopCurrent(); play(); } }
-        });
-        // Search input and status are kept in memory but displayed only when ⋮ → 찾기 opens.
+
+        title = label("TXT 파일을 열어 주세요", 13, Color.DKGRAY);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        root.addView(title);
+
+        // Keep these status controls available for existing bookmark logic,
+        // but do not clutter the reader surface with the old progress/seekbars.
+        progress = label("", 12, Color.GRAY);
+        progress.setVisibility(View.GONE);
+        locationLabel = label("", 12, Color.GRAY);
+        locationLabel.setVisibility(View.GONE);
+        locationSeek = new SeekBar(this);
+        locationSeek.setMax(1000);
+        locationSeek.setVisibility(View.GONE);
+
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
-        searchInput.setTextSize(16);
         searchInput.setHint("단어 또는 문장 검색");
-        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        searchInput.setOnEditorActionListener((v, actionId, event) -> {
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) { findSearch(false); return true; }
-            return false;
-        });
-        searchStatus = label("검색어를 입력하면 해당 페이지로 이동합니다.",12,Color.GRAY);
-        TextView sub = label("텍스트 미리보기 · 읽는 문장 자동 표시",17,Color.rgb(25,44,70)); sub.setTypeface(null,Typeface.BOLD);
-        root.addView(sub);
+        searchStatus = label("검색어를 입력하면 해당 페이지로 이동합니다.", 12, Color.GRAY);
+
         contentScroll = new ScrollView(this);
+        contentScroll.setFillViewport(true);
         contentScroll.setBackgroundColor(Color.WHITE);
-        body = label("파일을 불러오면 여기에 내용이 표시됩니다.",16,Color.rgb(38,44,54));
-        body.setTextIsSelectable(true); body.setPadding(dp(16),dp(16),dp(16),dp(16));
-        contentScroll.addView(body);
-        root.addView(contentScroll,new LinearLayout.LayoutParams(-1,0,1));
+        body = label("오른쪽 위 ⋮ → 열기에서 TXT 파일을 선택해 주세요.", 17, ink);
+        body.setLineSpacing(dp(5), 1.1f);
+        body.setTextIsSelectable(true);
+        body.setPadding(dp(17), dp(18), dp(17), dp(18));
+        contentScroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(-1, 0, 1);
+        bookParams.topMargin = dp(8);
+        root.addView(contentScroll, bookParams);
+
         LinearLayout paging = new LinearLayout(this);
         paging.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(paging);
-        Button previous = button("◀ 이전");
-        paging.addView(previous, new LinearLayout.LayoutParams(0,dp(48),1));
-        pageLabel = label("1 / 1 페이지",14,Color.rgb(25,44,70));
+        root.addView(paging, new LinearLayout.LayoutParams(-1, dp(48)));
+        Button previous = button("‹ 이전");
+        paging.addView(previous, new LinearLayout.LayoutParams(0, dp(46), 1));
+        pageLabel = label("1 / 1", 13, ink);
         pageLabel.setGravity(Gravity.CENTER);
-        paging.addView(pageLabel,new LinearLayout.LayoutParams(0,dp(48),1));
-        Button next = button("다음 ▶");
-        paging.addView(next,new LinearLayout.LayoutParams(0,dp(48),1));
-        previous.setOnClickListener(v -> showPage(currentPage-1));
-        next.setOnClickListener(v -> showPage(currentPage+1));
-        // Wait until the screen has its real dimensions before calculating page boundaries.
+        paging.addView(pageLabel, new LinearLayout.LayoutParams(0, dp(46), 1));
+        Button next = button("다음 ›");
+        paging.addView(next, new LinearLayout.LayoutParams(0, dp(46), 1));
+        previous.setOnClickListener(v -> showPage(currentPage - 1));
+        next.setOnClickListener(v -> showPage(currentPage + 1));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(actions, new LinearLayout.LayoutParams(-1, dp(62)));
+        playButton = button("▶ 재생");
+        timerButton = button("⏱ 계속 재생");
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -1, 1);
+        left.rightMargin = dp(6);
+        actions.addView(playButton, left);
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
+        right.leftMargin = dp(6);
+        actions.addView(timerButton, right);
+        playButton.setOnClickListener(v -> { if (reading) pause(); else play(); });
+        timerButton.setOnClickListener(v -> chooseTimer());
+
+        // Display text selection remains possible: long-press a phrase, then press play.
+        // The selected offset is used only if the user actively selected a range.
         contentScroll.post(() -> rebuildPages(characterOffset));
     }
 
@@ -661,7 +652,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         clearHighlight();
         displayedText=new SpannableString(fullText.substring(start,end));
         body.setText(displayedText,TextView.BufferType.SPANNABLE);
-        pageLabel.setText(String.format(Locale.KOREA,"%d / %d 페이지",currentPage+1,pageStarts.size()));
+        pageLabel.setText(String.format(Locale.KOREA,"%d / %d",currentPage+1,pageStarts.size()));
         contentScroll.scrollTo(0,0);
         if (!fullText.isEmpty() && characterOffset>=start && characterOffset<end)
             applyHighlight(characterOffset);
@@ -698,6 +689,16 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     }
     private void play() {
         if(chunks.isEmpty()) { pickFile(); return; }
+        // A selected phrase overrides the saved bookmark. Otherwise resume normally.
+        if (body != null && body.getText() instanceof Spannable) {
+            int selection = Selection.getSelectionStart(body.getText());
+            int selectionEnd = Selection.getSelectionEnd(body.getText());
+            if (selection >= 0 && selectionEnd >= 0 && selection != selectionEnd && !pageStarts.isEmpty()) {
+                characterOffset = Math.min(fullText.length(), pageStarts.get(currentPage) + Math.min(selection, selectionEnd));
+                updateIndexFromOffset();
+                savePosition();
+            }
+        }
         if(!ready) { toast("음성 엔진을 준비 중입니다."); return; }
         if(index>=chunks.size()) {
             index=0; characterOffset=0; savePosition();
