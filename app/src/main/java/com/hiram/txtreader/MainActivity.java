@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
@@ -20,6 +21,12 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.text.Selection;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.style.BackgroundColorSpan;
+import android.widget.Spinner;
+import android.widget.ArrayAdapter;
+import android.widget.AdapterView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -37,7 +44,31 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final ArrayList<String> chunks = new ArrayList<>();
     private final ArrayList<Integer> chunkStarts = new ArrayList<>();
     private TextToSpeech tts;
-    private TextView title, progress, body, speedLabel, locationLabel;
+    private TextView title, progress, body, speedLabel, locationLabel, timerLabel;
+    private Spinner timerSpinner;
+    private SpannableString displayedText;
+    private BackgroundColorSpan readingHighlight;
+    private int highlightStart = -1, highlightEnd = -1;
+    private int timerMode = 3; // 0=30 min, 1=60 min, 2=90 min, 3=unlimited
+    private long remainingMs = -1L;
+    private long startedAtMs = 0L;
+    private boolean timerTickScheduled = false;
+    private final Runnable timerTick = new Runnable() {
+        @Override public void run() {
+            timerTickScheduled = false;
+            if (!reading || timerMode == 3) return;
+            long left = remainingMs - (SystemClock.elapsedRealtime() - startedAtMs);
+            if (left <= 0L) {
+                remainingMs = 0;
+                stopCurrent();
+                progress.setText("취침 타이머가 종료되어 낭독을 멈췄습니다.");
+                toast("취침 타이머가 종료되었습니다.");
+                return;
+            }
+            updateTimerLabel(left);
+            scheduleTimerTick();
+        }
+    };
     private SeekBar locationSeek;
     private boolean movingLocation = false;
     private int characterOffset = 0;
@@ -121,7 +152,27 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             public void onStartTrackingTouch(SeekBar s) {}
             public void onStopTrackingTouch(SeekBar s) { if (reading) { stopCurrent(); play(); } }
         });
-        TextView sub = label("텍스트 미리보기",17,Color.rgb(25,44,70)); sub.setTypeface(null,Typeface.BOLD);
+        TextView timerHeading = label("취침 타이머", 15, Color.rgb(25,44,70));
+        timerHeading.setTypeface(null, Typeface.BOLD);
+        root.addView(timerHeading);
+        timerSpinner = new Spinner(this);
+        String[] choices = {"30분 후 정지", "1시간 후 정지", "1시간 30분 후 정지", "계속 재생"};
+        ArrayAdapter<String> timerAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, choices);
+        timerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        timerSpinner.setAdapter(timerAdapter);
+        root.addView(timerSpinner);
+        timerLabel = label("시간 제한 없이 재생", 13, Color.DKGRAY);
+        root.addView(timerLabel);
+        timerSpinner.setSelection(3);
+        timerSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                timerMode = pos;
+                resetTimer();
+                updateTimerLabel(remainingMs);
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        TextView sub = label("텍스트 미리보기 · 읽는 문장 자동 표시",17,Color.rgb(25,44,70)); sub.setTypeface(null,Typeface.BOLD);
         root.addView(sub);
         contentScroll = new ScrollView(this);
         contentScroll.setBackgroundColor(Color.WHITE);
@@ -168,7 +219,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             updateIndexFromOffset();
             fileName = uri.getLastPathSegment();
             if (fileName == null) fileName="선택한 TXT";
-            title.setText(fileName); body.setText(fullText);
+            title.setText(fileName); displayedText = new SpannableString(fullText);
+            readingHighlight = null; highlightStart = -1; highlightEnd = -1;
+            body.setText(displayedText, TextView.BufferType.SPANNABLE);
+            resetTimer();
             contentScroll.scrollTo(0,0);
             if (save) getPreferences(0).edit().putString("uri",uri.toString()).putInt("offset",0).apply();
             updateStatus();
@@ -213,30 +267,134 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             toast("한국어 TTS 음성 데이터를 설치해 주세요.");
         ready = true; tts.setSpeechRate(speed);
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) {}
+            @Override public void onStart(String id) {
+                main.post(() -> {
+                    int[] pair = parseUtteranceId(id);
+                    if (pair == null || pair[0] != generation || pair[1] != index || !reading) return;
+                    highlightCurrentSentence(characterOffset);
+                });
+            }
+            @Override public void onRangeStart(String id, int start, int end, int frame) {
+                main.post(() -> {
+                    int[] pair = parseUtteranceId(id);
+                    if (pair == null || pair[0] != generation || pair[1] != index || !reading) return;
+                    int offset = utteranceBaseOffset + start;
+                    if (offset >= 0 && offset < fullText.length()) {
+                        characterOffset = offset;
+                        highlightCurrentSentence(offset);
+                        updateStatus();
+                    }
+                });
+            }
             @Override public void onDone(String id) {
-                String[] parts=id.split(":");
-                if(parts.length!=2) return;
-                int gen, finished;
-                try { gen=Integer.parseInt(parts[0]); finished=Integer.parseInt(parts[1]); }
-                catch(NumberFormatException ex) { return; }
+                int[] pair = parseUtteranceId(id);
+                if (pair == null) return;
+                int gen=pair[0], finished=pair[1];
                 main.post(() -> {
                     if (gen!=generation || !reading || finished!=index) return;
                     index++;
                     characterOffset = index < chunkStarts.size() ? chunkStarts.get(index) : fullText.length();
                     savePosition(); updateStatus();
-                    if(index>=chunks.size()) { reading=false; playButton.setText("▶ 다시 듣기"); }
+                    if(index>=chunks.size()) {
+                        settleTimer(); reading=false; playButton.setText("▶ 다시 듣기");
+                        clearHighlight(); updateTimerLabel(remainingMs);
+                    }
                     else speakNext();
                 });
             }
-            @Override public void onError(String id) { main.post(() -> {reading=false; playButton.setText("▶ 재생");}); }
+            @Override public void onError(String id) { main.post(() -> {
+                int[] pair = parseUtteranceId(id);
+                if (pair != null && pair[0] == generation && reading) stopCurrent();
+            }); }
         });
+    }
+    private int utteranceBaseOffset = 0;
+    private int[] parseUtteranceId(String id) {
+        if (id == null) return null;
+        String[] values = id.split(":");
+        if (values.length != 2) return null;
+        try { return new int[]{Integer.parseInt(values[0]), Integer.parseInt(values[1])}; }
+        catch (NumberFormatException e) { return null; }
+    }
+    private long timerDurationMs() {
+        switch(timerMode) {
+            case 0: return 30L * 60_000L;
+            case 1: return 60L * 60_000L;
+            case 2: return 90L * 60_000L;
+            default: return -1L;
+        }
+    }
+    private void resetTimer() {
+        main.removeCallbacks(timerTick); timerTickScheduled = false;
+        remainingMs = timerDurationMs();
+        startedAtMs = SystemClock.elapsedRealtime();
+        if (reading && remainingMs > 0) scheduleTimerTick();
+        updateTimerLabel(remainingMs);
+    }
+    private void settleTimer() {
+        main.removeCallbacks(timerTick); timerTickScheduled = false;
+        if (reading && timerMode != 3 && remainingMs >= 0)
+            remainingMs = Math.max(0, remainingMs - (SystemClock.elapsedRealtime() - startedAtMs));
+    }
+    private void scheduleTimerTick() {
+        if (!timerTickScheduled && reading && timerMode != 3) {
+            timerTickScheduled = true;
+            main.postDelayed(timerTick, 500L);
+        }
+    }
+    private void updateTimerLabel(long left) {
+        if (timerLabel == null) return;
+        if (timerMode == 3) {timerLabel.setText("시간 제한 없이 재생"); return;}
+        long secs = Math.max(0, left) / 1000;
+        timerLabel.setText(String.format(Locale.KOREA,"남은 시간 %02d:%02d:%02d%s",
+            secs/3600, (secs/60)%60, secs%60, reading ? " · 작동 중" : " · 일시정지"));
+    }
+    private void clearHighlight() {
+        if (body == null || readingHighlight == null || !(body.getText() instanceof Spannable)) return;
+        ((Spannable)body.getText()).removeSpan(readingHighlight);
+        readingHighlight = null; highlightStart = -1; highlightEnd = -1;
+    }
+    private void highlightCurrentSentence(int offset) {
+        if (body == null || fullText.isEmpty()) return;
+        offset = Math.min(Math.max(offset, 0), fullText.length()-1);
+        int start=offset, end=offset;
+        // Highlight the sentence bounded by punctuation or a line break.
+        while(start > 0 && !isSentenceBreak(fullText.charAt(start-1))) start--;
+        while(end < fullText.length() && !isSentenceBreak(fullText.charAt(end))) end++;
+        while(start < end && Character.isWhitespace(fullText.charAt(start))) start++;
+        if (end < fullText.length() && fullText.charAt(end) != '\n') end++;
+        if (start >= end) return;
+        if (highlightStart == start && highlightEnd == end) return;
+        clearHighlight();
+        if (!(body.getText() instanceof Spannable)) return;
+        readingHighlight = new BackgroundColorSpan(Color.rgb(255,235,130));
+        ((Spannable)body.getText()).setSpan(readingHighlight,start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        highlightStart=start; highlightEnd=end;
+        int target = start;
+        contentScroll.post(() -> {
+            if (body.getLayout() == null) return;
+            int line = body.getLayout().getLineForOffset(Math.min(target, body.length()));
+            int y = body.getLayout().getLineTop(line);
+            int viewport = contentScroll.getHeight();
+            // Keep the active sentence in the upper third of the visible text.
+            int destination = Math.max(0, y - viewport / 3);
+            if (Math.abs(contentScroll.getScrollY() - destination) > dp(28))
+                contentScroll.smoothScrollTo(0, destination);
+        });
+    }
+    private boolean isSentenceBreak(char c) {
+        return c == '\n' || c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？';
     }
     private void play() {
         if(chunks.isEmpty()) { toast("TXT 파일을 먼저 불러와 주세요."); return; }
         if(!ready) { toast("음성 엔진을 준비 중입니다."); return; }
         if(index>=chunks.size()) { index=0; characterOffset=0; }
-        reading=true; playButton.setText("Ⅱ 일시정지"); speakNext();
+        if (timerMode != 3 && remainingMs <= 0) resetTimer();
+        reading=true;
+        startedAtMs = SystemClock.elapsedRealtime();
+        if (timerMode != 3) scheduleTimerTick();
+        updateTimerLabel(remainingMs);
+        playButton.setText("Ⅱ 일시정지"); speakNext();
     }
     private void speakNext() {
         if(!reading || index>=chunks.size()) return;
@@ -250,13 +408,18 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             if (index>=chunks.size()) { reading=false; playButton.setText("▶ 다시 듣기"); updateStatus(); return; }
             speakNext(); return;
         }
+        utteranceBaseOffset = chunkStarts.get(index) + relative;
+        highlightCurrentSentence(utteranceBaseOffset);
         int result=tts.speak(toSpeak,TextToSpeech.QUEUE_FLUSH,null,id);
         if(result==TextToSpeech.ERROR) { reading=false; playButton.setText("▶ 재생"); toast("음성 재생에 실패했습니다."); }
         updateStatus();
     }
     private void pause() { stopCurrent(); updateStatus(); }
     private void stopCurrent() {
+        settleTimer();
         generation++; reading=false;
+        clearHighlight();
+        updateTimerLabel(remainingMs);
         if(tts!=null) tts.stop();
         if(playButton!=null) playButton.setText("▶ 재생");
         savePosition();
