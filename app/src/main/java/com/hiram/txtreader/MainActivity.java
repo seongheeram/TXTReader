@@ -8,12 +8,20 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.text.Layout;
+import android.util.TypedValue;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -45,6 +53,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Set;
 import java.util.Locale;
 
 public class MainActivity extends Activity implements TextToSpeech.OnInitListener {
@@ -53,9 +64,23 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private final ArrayList<String> chunks = new ArrayList<>();
     private final ArrayList<Integer> chunkStarts = new ArrayList<>();
     private TextToSpeech tts;
+    private String chosenVoiceName = "";
+    private String selectedEnginePackage = ""; // empty means Android system default
+    private int ttsInitGeneration = 0;
+    private boolean showVoicesAfterEngineChange = false;
     // Absolute UTF-16 character offsets for pages, computed from the visible TextView dimensions.
     private final ArrayList<Integer> pageStarts = new ArrayList<>();
     private int currentPage = 0;
+    private float readerFontSp = 17f;
+    private ScaleGestureDetector pinchDetector;
+    private boolean pinchActive = false;
+    // Separate the screen bookmark from the audio playback bookmark.
+    private boolean restoringVisiblePosition = false;
+    private int savedViewOffset = 0;
+    private int savedViewScrollY = 0;
+    private int reflowAnchor = 0;
+    private int reflowLineOffset = 0;
+    private boolean restoreScrollAfterReflow = false;
     private TextView pageLabel;
     private EditText searchInput;
     private String searchTerm = "";
@@ -67,7 +92,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private String currentFileKey = "";
     private boolean paginationPending = false;
     private TextView title, progress, body, speedLabel, locationLabel;
-    private Button timerButton;
+    private Button timerButton, speedButton;
     private SpannableString displayedText;
     private BackgroundColorSpan readingHighlight;
     private int highlightStart = -1, highlightEnd = -1;
@@ -105,13 +130,26 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        // Keep Android's status bar (clock/battery) and system navigation visible.
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         getWindow().setStatusBarColor(Color.rgb(19, 36, 58));
         getWindow().setNavigationBarColor(Color.rgb(19, 36, 58));
+        getWindow().getDecorView().setSystemUiVisibility(0);
+        // Android 15+ (target 35) enforces edge-to-edge. We reserve physical space
+        // for BOTH system bars explicitly so the bottom controls never get covered.
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+        }
+        readerFontSp = Math.max(12f, Math.min(36f, getPreferences(0).getFloat("reader_font_sp", 17f)));
+        speed = getPreferences(0).getFloat("reading_speed", 1.0f);
+        selectedEnginePackage = getPreferences(0).getString("selected_tts_engine", "");
+        chosenVoiceName = getPreferences(0).getString(voicePreferenceKey(selectedEnginePackage), "");
+        if (speed != 1.0f && speed != 1.2f && speed != 1.4f && speed != 1.6f && speed != 2.0f) speed = 1.0f;
         buildUi();
         timerMode = getPreferences(0).getInt("timer_mode", 3);
         if (timerMode < 0 || timerMode > 3) timerMode = 3;
         resetTimer();
-        tts = new TextToSpeech(this, this);
+        initializeEngine(selectedEnginePackage);
         // ACTION_GET_CONTENT grants only temporary access. Reopen the private snapshot
         // so the last book and its reading position survive process restarts.
         File lastBook = new File(getFilesDir(), "last_opened.txt");
@@ -139,10 +177,18 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(14), dp(10), dp(14), dp(12));
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(dp(14) + bars.left, dp(10) + bars.top,
+                        dp(14) + bars.right, dp(12) + bars.bottom);
+                return insets;
+            });
+        }
         root.setBackgroundColor(pale);
         setContentView(root);
 
-        // Requested reader-first layout: small header, full-height book, 2 bottom buttons.
+        // Reader-first layout: small header, full-height book, three bottom controls.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -158,9 +204,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             PopupMenu menu = new PopupMenu(this, menuButton);
             menu.getMenu().add(0, 1, 0, "열기");
             menu.getMenu().add(0, 2, 1, "찾기");
+            menu.getMenu().add(0, 3, 2, "음성 설정");
             menu.setOnMenuItemClickListener(item -> {
                 if (item.getItemId() == 1) { pickFile(); return true; }
                 if (item.getItemId() == 2) { showFindDialog(); return true; }
+                if (item.getItemId() == 3) { showVoiceSettings(); return true; }
                 return false;
             });
             menu.show();
@@ -186,10 +234,81 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         searchInput.setHint("단어 또는 문장 검색");
         searchStatus = label("검색어를 입력하면 해당 페이지로 이동합니다.", 12, Color.GRAY);
 
-        contentScroll = new ScrollView(this);
+        // Vertical motion scrolls WITHIN the page. A deliberate horizontal gesture
+        // turns to the previous/next page without stealing ordinary vertical scrolling.
+        contentScroll = new ScrollView(this) {
+            private float downX, downY;
+            private boolean tracking;
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                // Pinch gestures exclusively change font size; single-finger gestures
+                // retain ordinary scrolling, selection and horizontal page turning.
+                if (event.getPointerCount() >= 2 || pinchActive) {
+                    pinchDetector.onTouchEvent(event);
+                    if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
+                        tracking = false;
+                        pinchActive = true;
+                    }
+                    if (event.getActionMasked() == MotionEvent.ACTION_UP ||
+                        event.getActionMasked() == MotionEvent.ACTION_CANCEL) pinchActive = false;
+                    return true;
+                }
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getX(); downY = event.getY(); tracking = true;
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                        tracking = false;
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        if (tracking && event.getPointerCount() == 1) {
+                            float dx = event.getX() - downX;
+                            float dy = event.getY() - downY;
+                            tracking = false;
+                            if (Math.abs(dx) > dp(72) && Math.abs(dx) > Math.abs(dy) * 1.35f) {
+                                showPage(currentPage + (dx < 0 ? 1 : -1));
+                                event.setAction(MotionEvent.ACTION_CANCEL);
+                                super.dispatchTouchEvent(event);
+                                return true;
+                            }
+                        }
+                        break;
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        contentScroll.setOnScrollChangeListener((View v, int x, int y, int oldX, int oldY) -> {
+            if (!restoringVisiblePosition && !restoreScrollAfterReflow && !fullText.isEmpty())
+                saveVisiblePosition();
+        });
         contentScroll.setFillViewport(true);
         contentScroll.setBackgroundColor(Color.WHITE);
         body = label("오른쪽 위 ⋮ → 열기에서 TXT 파일을 선택해 주세요.", 17, ink);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, readerFontSp);
+        pinchDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            private float gestureFont;
+            @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
+                // Save the first visible character, not the voice bookmark or page number.
+                reflowAnchor = visibleTextOffset();
+                reflowLineOffset = visibleLineOffset();
+                gestureFont = readerFontSp;
+                return true;
+            }
+            @Override public boolean onScale(ScaleGestureDetector detector) {
+                gestureFont = Math.max(12f, Math.min(36f, gestureFont * detector.getScaleFactor()));
+                // Visual feedback while the fingers are moving. Repaginate only once
+                // at gesture end to avoid repeated expensive layouts.
+                body.setTextSize(TypedValue.COMPLEX_UNIT_SP, gestureFont);
+                return true;
+            }
+            @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                if (Math.abs(gestureFont - readerFontSp) < 0.3f) return;
+                readerFontSp = Math.round(gestureFont * 2f) / 2f;
+                getPreferences(0).edit().putFloat("reader_font_sp", readerFontSp).apply();
+                body.setTextSize(TypedValue.COMPLEX_UNIT_SP, readerFontSp);
+                restoreScrollAfterReflow = true;
+                rebuildPages(reflowAnchor);
+            }
+        });
         body.setLineSpacing(dp(5), 1.1f);
         body.setTextIsSelectable(true);
         body.setPadding(dp(17), dp(18), dp(17), dp(18));
@@ -215,19 +334,61 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         actions.setOrientation(LinearLayout.HORIZONTAL);
         root.addView(actions, new LinearLayout.LayoutParams(-1, dp(62)));
         playButton = button("▶ 재생");
+        speedButton = button(formatSpeed(speed));
         timerButton = button("⏱ 계속 재생");
-        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -1, 1);
-        left.rightMargin = dp(6);
-        actions.addView(playButton, left);
-        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
-        right.leftMargin = dp(6);
-        actions.addView(timerButton, right);
+        // Three equally reachable controls: play | speed | timer.
+        LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        playParams.rightMargin = dp(3);
+        actions.addView(playButton, playParams);
+        LinearLayout.LayoutParams speedParams = new LinearLayout.LayoutParams(0, -1, 0.85f);
+        speedParams.leftMargin = dp(3);
+        speedParams.rightMargin = dp(3);
+        actions.addView(speedButton, speedParams);
+        LinearLayout.LayoutParams timerParams = new LinearLayout.LayoutParams(0, -1, 1.4f);
+        timerParams.leftMargin = dp(3);
+        actions.addView(timerButton, timerParams);
+        speedButton.setTextSize(13);
+        timerButton.setTextSize(12);
+        playButton.setTextSize(13);
         playButton.setOnClickListener(v -> { if (reading) pause(); else play(); });
+        speedButton.setOnClickListener(v -> chooseSpeed());
         timerButton.setOnClickListener(v -> chooseTimer());
 
         // Display text selection remains possible: long-press a phrase, then press play.
         // The selected offset is used only if the user actively selected a range.
         contentScroll.post(() -> rebuildPages(characterOffset));
+    }
+
+    private String formatSpeed(float value) {
+        return String.format(Locale.KOREA, "%.1f배", value);
+    }
+
+    private void chooseSpeed() {
+        final float[] rates = {1.0f, 1.2f, 1.4f, 1.6f, 2.0f};
+        final String[] labels = {"1배", "1.2배", "1.4배", "1.6배", "2배"};
+        int selected = 0;
+        for (int i = 0; i < rates.length; i++) {
+            if (Math.abs(speed - rates[i]) < 0.01f) { selected = i; break; }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("읽기 속도")
+            .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                boolean wasReading = reading;
+                if (wasReading) stopCurrent();
+                speed = rates[which];
+                getPreferences(0).edit().putFloat("reading_speed", speed).apply();
+                speedButton.setText(labels[which]);
+                if (tts != null && ready) tts.setSpeechRate(speed);
+                dialog.dismiss();
+                // Restart the current utterance from the last tracked offset so
+                // the new speed applies immediately, not at the next chunk.
+                if (wasReading) {
+                    updateIndexFromOffset();
+                    play();
+                }
+            })
+            .setNegativeButton("취소", null)
+            .show();
     }
 
     private void showFindDialog() {
@@ -422,6 +583,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             // A never-opened TXT begins at its first character; each prior TXT has a bookmark.
             characterOffset = Math.max(0, Math.min(getPreferences(0).getInt(currentFileKey,0), fullText.length()));
             updateIndexFromOffset();
+            savedViewOffset = Math.max(0, Math.min(
+                getPreferences(0).getInt(currentFileKey + "_view_offset", characterOffset),
+                Math.max(0, fullText.length() - 1)));
+            savedViewScrollY = Math.max(0, getPreferences(0).getInt(currentFileKey + "_view_scroll", 0));
+            restoringVisiblePosition = true;
             fileName = save ? getDisplayName(uri) :
                     getPreferences(0).getString("last_file_name",getDisplayName(uri));
             title.setText(fileName);
@@ -438,7 +604,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                         .putString("uri",Uri.fromFile(new File(getFilesDir(),"last_opened.txt")).toString())
                         .apply();
             }
-            rebuildPages(characterOffset);
+            rebuildPages(savedViewOffset);
             updateStatus();
         } catch (Exception e) { toast("불러오기 실패: " + e.getMessage()); }
     }
@@ -474,12 +640,219 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             position=end;
         }
     }
+    private String voicePreferenceKey(String enginePackage) {
+        return enginePackage == null || enginePackage.isEmpty()
+                ? "selected_tts_voice" : "tts_voice_" + enginePackage;
+    }
+
+    // Each engine gets its own TextToSpeech instance. Engine discovery and audio
+    // synthesis are provided by Android; no proprietary voice files are bundled.
+    private void initializeEngine(String requestedPackage) {
+        stopCurrent();
+        ready = false;
+        int token = ++ttsInitGeneration;
+        if (tts != null) {
+            tts.shutdown();
+            tts = null;
+        }
+        TextToSpeech.OnInitListener listener = status -> main.post(() -> {
+            if (token != ttsInitGeneration || isFinishing() || isDestroyed()) return;
+            if (status != TextToSpeech.SUCCESS) {
+                if (requestedPackage != null && !requestedPackage.isEmpty()) {
+                    toast("선택한 음성 엔진을 시작할 수 없어 기본 엔진으로 돌아갑니다.");
+                    selectedEnginePackage = "";
+                    chosenVoiceName = getPreferences(0).getString(voicePreferenceKey(""), "");
+                    getPreferences(0).edit().remove("selected_tts_engine").apply();
+                    initializeEngine("");
+                } else toast("기본 음성 엔진을 시작하지 못했습니다.");
+                return;
+            }
+            selectedEnginePackage = requestedPackage == null ? "" : requestedPackage;
+            chosenVoiceName = getPreferences(0).getString(voicePreferenceKey(selectedEnginePackage), "");
+            getPreferences(0).edit().putString("selected_tts_engine", selectedEnginePackage).apply();
+            onInit(status);
+            if (showVoicesAfterEngineChange && ready) {
+                showVoicesAfterEngineChange = false;
+                showVoicePicker();
+            }
+        });
+        try {
+            if (requestedPackage == null || requestedPackage.isEmpty())
+                tts = new TextToSpeech(this, listener);
+            else tts = new TextToSpeech(this, listener, requestedPackage);
+        } catch (RuntimeException e) {
+            if (requestedPackage != null && !requestedPackage.isEmpty()) {
+                toast("선택한 엔진을 열 수 없어 기본 엔진을 사용합니다.");
+                selectedEnginePackage = "";
+                initializeEngine("");
+            } else toast("음성 엔진 초기화에 실패했습니다.");
+        }
+    }
+
+    private void showVoiceSettings() {
+        String active = selectedEnginePackage.isEmpty() ? "휴대폰 기본 음성 엔진" : selectedEnginePackage;
+        new AlertDialog.Builder(this)
+                .setTitle("음성 설정")
+                .setMessage("현재 엔진: " + active + "\n선택한 음성: "
+                        + (chosenVoiceName.isEmpty() ? "기본 한국어 음성" : chosenVoiceName))
+                .setItems(new String[]{"음성 엔진 선택", "한국어 음성 선택 · 미리 듣기"}, (d, which) -> {
+                    if (which == 0) showEnginePicker();
+                    else showVoicePicker();
+                })
+                .setNegativeButton("닫기", null).show();
+    }
+
+    private void showEnginePicker() {
+        if (tts == null || !ready) {
+            toast("음성 엔진을 준비 중입니다.");
+            return;
+        }
+        List<TextToSpeech.EngineInfo> installed = tts.getEngines();
+        ArrayList<TextToSpeech.EngineInfo> engines = new ArrayList<>();
+        if (installed != null) engines.addAll(installed);
+        Collections.sort(engines, (a, b) -> a.label.compareToIgnoreCase(b.label));
+        String[] entries = new String[engines.size() + 1];
+        entries[0] = "휴대폰 기본 음성 엔진";
+        int selected = 0;
+        for (int i = 0; i < engines.size(); i++) {
+            TextToSpeech.EngineInfo info = engines.get(i);
+            entries[i + 1] = info.label + " (" + info.name + ")";
+            if (info.name.equals(selectedEnginePackage)) selected = i + 1;
+        }
+        final int[] choice = {selected};
+        new AlertDialog.Builder(this)
+                .setTitle("설치된 TTS 엔진")
+                .setSingleChoiceItems(entries, selected, (dialog, which) -> choice[0] = which)
+                .setPositiveButton("선택", (dialog, which) -> {
+                    String chosenEngine = choice[0] == 0 ? "" : engines.get(choice[0] - 1).name;
+                    if (chosenEngine.equals(selectedEnginePackage)) {
+                        showVoicePicker();
+                        return;
+                    }
+                    showVoicesAfterEngineChange = true;
+                    // Stop the current book, but retain its saved audio bookmark and visible page.
+                    initializeEngine(chosenEngine);
+                })
+                .setNegativeButton("취소", null).show();
+    }
+
+    // Select only Korean voices exposed by the currently installed Android TTS engine.
+    // The application does not redistribute proprietary voice data.
+    private ArrayList<Voice> installedKoreanVoices() {
+        ArrayList<Voice> result = new ArrayList<>();
+        if (tts == null || !ready) return result;
+        Set<Voice> all = tts.getVoices();
+        if (all == null) return result;
+        for (Voice v : all) {
+            if (v != null && v.getLocale() != null
+                    && "ko".equalsIgnoreCase(v.getLocale().getLanguage())) result.add(v);
+        }
+        Collections.sort(result, Comparator.comparing(Voice::getName, String.CASE_INSENSITIVE_ORDER));
+        return result;
+    }
+
+    private Voice getVoiceByName(String name) {
+        if (name == null || name.isEmpty()) return null;
+        for (Voice voice : installedKoreanVoices()) {
+            if (name.equals(voice.getName())) return voice;
+        }
+        return null;
+    }
+
+    private void applySavedVoice() {
+        if (!ready || tts == null || chosenVoiceName.isEmpty()) return;
+        Voice voice = getVoiceByName(chosenVoiceName);
+        if (voice != null) tts.setVoice(voice);
+        else {
+            chosenVoiceName = "";
+            getPreferences(0).edit().remove(voicePreferenceKey(selectedEnginePackage)).apply();
+        }
+    }
+
+    private String voiceLabel(Voice voice) {
+        String label = voice.getName();
+        String lang = voice.getLocale().toLanguageTag();
+        return label + " (" + lang + ")"
+                + (voice.isNetworkConnectionRequired() ? " · 인터넷 필요" : " · 오프라인 가능");
+    }
+
+    private void showVoicePicker() {
+        if (!ready || tts == null) {
+            toast("음성 엔진을 준비 중입니다.");
+            return;
+        }
+        ArrayList<Voice> voices = installedKoreanVoices();
+        if (voices.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("한국어 음성이 없습니다")
+                    .setMessage("휴대폰 설정의 텍스트 읽어주기(TTS)에서 한국어 음성을 설치하거나 음성 엔진을 변경해 주세요.")
+                    .setPositiveButton("확인", null)
+                    .show();
+            return;
+        }
+        String[] labels = new String[voices.size()];
+        int initial = 0;
+        for (int i = 0; i < voices.size(); i++) {
+            labels[i] = voiceLabel(voices.get(i));
+            if (voices.get(i).getName().equals(chosenVoiceName)) initial = i;
+        }
+        int[] chosen = {initial};
+        Voice previous = tts.getVoice();
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("한국어 음성 선택")
+                .setSingleChoiceItems(labels, initial, (d, which) -> chosen[0] = which)
+                .setPositiveButton("이 음성 사용", (d, w) -> {
+                    // Stop sample speech without overwriting the visible page position.
+                    tts.stop();
+                    Voice selected = voices.get(chosen[0]);
+                    int result = tts.setVoice(selected);
+                    if (result == TextToSpeech.SUCCESS) {
+                        chosenVoiceName = selected.getName();
+                        getPreferences(0).edit().putString(voicePreferenceKey(selectedEnginePackage), chosenVoiceName).apply();
+                        tts.setSpeechRate(speed);
+                        toast("음성을 변경했습니다.");
+                    } else {
+                        if (previous != null) tts.setVoice(previous);
+                        toast("이 음성을 사용할 수 없습니다. 다른 음성을 선택해 주세요.");
+                    }
+                })
+                .setNeutralButton("미리 듣기", null)
+                .setNegativeButton("취소", (d, w) -> {
+                    tts.stop();
+                    if (previous != null) tts.setVoice(previous);
+                    tts.setSpeechRate(speed);
+                })
+                .create();
+        dialog.setOnShowListener(d -> {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                // Preview should not share the book utterance ID or advance its bookmark.
+                if (reading) stopCurrent();
+                Voice preview = voices.get(chosen[0]);
+                if (tts.setVoice(preview) != TextToSpeech.SUCCESS) {
+                    toast("이 음성으로 미리 듣기 할 수 없습니다.");
+                    return;
+                }
+                tts.setSpeechRate(speed);
+                int result = tts.speak("안녕하세요. TXT 낭독기 음성 미리 듣기입니다.",
+                        TextToSpeech.QUEUE_FLUSH, null, "voice_preview");
+                if (result == TextToSpeech.ERROR) toast("미리 듣기를 시작하지 못했습니다.");
+            });
+        });
+        dialog.setOnCancelListener(d -> {
+            tts.stop();
+            if (previous != null) tts.setVoice(previous);
+            tts.setSpeechRate(speed);
+        });
+        dialog.show();
+    }
+
     @Override public void onInit(int status) {
         if (status!=TextToSpeech.SUCCESS) { toast("음성 엔진을 시작하지 못했습니다."); return; }
         int result=tts.setLanguage(Locale.KOREAN);
         if(result==TextToSpeech.LANG_MISSING_DATA || result==TextToSpeech.LANG_NOT_SUPPORTED)
             toast("한국어 TTS 음성 데이터를 설치해 주세요.");
         ready = true; tts.setSpeechRate(speed);
+        applySavedVoice();
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override public void onStart(String id) {
                 main.post(() -> {
@@ -604,7 +977,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             TextPaint paint = body.getPaint();
             android.graphics.Paint.FontMetricsInt fm = paint.getFontMetricsInt();
             int lineHeight = Math.max(1, (fm.descent - fm.ascent) + dp(3));
-            int maxLines = Math.max(1, viewportHeight / lineHeight);
+            // A page has roughly 1.6 screenfuls of text: it can be scrolled
+            // vertically, but still has meaningful previous/next page boundaries.
+            int maxLines = Math.max(1, (int) Math.ceil((viewportHeight / (double) lineHeight) * 1.6));
             int pos = 0, lines = 0, length = fullText.length();
             while (pos < length) {
                 int lineEnd = pos;
@@ -627,8 +1002,30 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 }
             }
         }
-        currentPage = pageForOffset(Math.min(Math.max(0,desiredOffset),fullText.length()));
+        int offset = restoringVisiblePosition ? savedViewOffset : desiredOffset;
+        currentPage = pageForOffset(Math.min(Math.max(0,offset),fullText.length()));
         renderPage();
+        if (restoringVisiblePosition) {
+            final int oldScroll = savedViewScrollY;
+            contentScroll.post(() -> {
+                contentScroll.scrollTo(0, oldScroll);
+                restoringVisiblePosition = false;
+                saveVisiblePosition();
+            });
+        }
+        if (restoreScrollAfterReflow) {
+            restoreScrollAfterReflow = false;
+            final int target = reflowAnchor;
+            final int lineDelta = reflowLineOffset;
+            // Wait for the new TextView layout before translating character -> Y.
+            contentScroll.post(() -> {
+                if (body.getLayout() == null || pageStarts.isEmpty()) return;
+                int local = Math.max(0, Math.min(body.length(), target - pageStarts.get(currentPage)));
+                int line = body.getLayout().getLineForOffset(local);
+                contentScroll.scrollTo(0, Math.max(0, body.getLayout().getLineTop(line) + body.getPaddingTop() + lineDelta));
+                saveVisiblePosition();
+            });
+        }
     }
     private int pageForOffset(int offset) {
         int lo=0, hi=pageStarts.size()-1;
@@ -638,10 +1035,26 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
         return Math.max(0,hi);
     }
+    // Visible reading position is independent of the TextToSpeech characterOffset.
+    private int visibleTextOffset() {
+        if (pageStarts.isEmpty() || body == null || body.getLayout() == null) return characterOffset;
+        Layout layout = body.getLayout();
+        int y = Math.max(0, contentScroll.getScrollY() - body.getPaddingTop());
+        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight()-1)));
+        return Math.min(fullText.length(), pageStarts.get(currentPage) + layout.getLineStart(line));
+    }
+    private int visibleLineOffset() {
+        if (body == null || body.getLayout() == null) return 0;
+        Layout layout = body.getLayout();
+        int y = Math.max(0, contentScroll.getScrollY() - body.getPaddingTop());
+        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight()-1)));
+        return y - layout.getLineTop(line);
+    }
     private void showPage(int page) {
         if (pageStarts.isEmpty() || page<0 || page>=pageStarts.size()) return;
         currentPage=page;
         renderPage();
+        saveVisiblePosition();
         // Turning a page is for browsing; it does NOT silently jump the audio bookmark.
     }
     private void renderPage() {
@@ -740,6 +1153,13 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         if(playButton!=null) playButton.setText("▶ 재생");
         savePosition();
     }
+    private void saveVisiblePosition() {
+        if (currentFileKey.isEmpty() || fullText.isEmpty() || pageStarts.isEmpty() || contentScroll == null) return;
+        getPreferences(0).edit()
+            .putInt(currentFileKey + "_view_offset", pageStarts.get(currentPage))
+            .putInt(currentFileKey + "_view_scroll", contentScroll.getScrollY())
+            .apply();
+    }
     private void savePosition() {
         if (!currentFileKey.isEmpty())
             getPreferences(0).edit().putInt(currentFileKey,characterOffset).apply();
@@ -774,5 +1194,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         progress.setText("진행: " + Math.min(index+1,chunks.size()) + " / " + chunks.size() + "구간 · " + (reading ? "읽는 중" : "대기 중"));
     }
     private void toast(String message) { Toast.makeText(this,message,Toast.LENGTH_LONG).show(); }
-    @Override protected void onDestroy() { stopCurrent(); if(tts!=null) {tts.shutdown();tts=null;} super.onDestroy(); }
+    @Override protected void onStop() {
+        saveVisiblePosition();
+        super.onStop();
+    }
+    @Override protected void onDestroy() { ++ttsInitGeneration; stopCurrent(); if(tts!=null) {tts.shutdown();tts=null;} super.onDestroy(); }
 }
