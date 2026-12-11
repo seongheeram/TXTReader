@@ -277,8 +277,11 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             }
         };
         contentScroll.setOnScrollChangeListener((View v, int x, int y, int oldX, int oldY) -> {
-            if (!restoringVisiblePosition && !restoreScrollAfterReflow && !fullText.isEmpty())
+            if (!restoringVisiblePosition && !restoreScrollAfterReflow && !fullText.isEmpty()) {
+                currentPage = pageForOffset(visibleTextOffset());
+                updatePageLabel();
                 saveVisiblePosition();
+            }
         });
         contentScroll.setFillViewport(true);
         contentScroll.setBackgroundColor(Color.WHITE);
@@ -306,13 +309,21 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                 getPreferences(0).edit().putFloat("reader_font_sp", readerFontSp).apply();
                 body.setTextSize(TypedValue.COMPLEX_UNIT_SP, readerFontSp);
                 restoreScrollAfterReflow = true;
-                rebuildPages(reflowAnchor);
+                contentScroll.post(() -> rebuildPages(reflowAnchor));
             }
         });
         body.setLineSpacing(dp(5), 1.1f);
         body.setTextIsSelectable(true);
         body.setPadding(dp(17), dp(18), dp(17), dp(18));
         contentScroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        // Recalculate page anchors using the actual rendered document layout.
+        // Keep the full document in this TextView; page buttons only jump to anchors.
+        body.addOnLayoutChangeListener((v,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom) -> {
+            if ((right-left != oldRight-oldLeft) && !fullText.isEmpty() && !paginationPending) {
+                final int anchor = visibleTextOffset();
+                contentScroll.post(() -> rebuildPages(anchor));
+            }
+        });
         LinearLayout.LayoutParams bookParams = new LinearLayout.LayoutParams(-1, 0, 1);
         bookParams.topMargin = dp(8);
         root.addView(contentScroll, bookParams);
@@ -497,22 +508,14 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         return count;
     }
     private void showSearchHighlight() {
-        if (searchMatchStart<0 || pageStarts.isEmpty() || !(body.getText() instanceof Spannable)) return;
-        int pageStart=pageStarts.get(currentPage);
-        int pageEnd=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
-        int start=Math.max(searchMatchStart,pageStart)-pageStart;
-        int end=Math.min(searchMatchEnd,pageEnd)-pageStart;
-        if (start<end && end<=body.length()) {
-            ((Spannable)body.getText()).setSpan(
-                    new BackgroundColorSpan(Color.rgb(159,221,255)),start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-            final int at=start;
-            body.post(() -> {
-                if(body.getLayout()!=null) {
-                    int line=body.getLayout().getLineForOffset(Math.min(at,body.length()));
-                    contentScroll.smoothScrollTo(0,Math.max(0,body.getLayout().getLineTop(line)-dp(24)));
-                }
-            });
-        }
+        if (searchMatchStart < 0 || !(body.getText() instanceof Spannable)) return;
+        int start = Math.max(0, searchMatchStart);
+        int end = Math.min(body.length(), searchMatchEnd);
+        if (start >= end) return;
+        ((Spannable) body.getText()).setSpan(
+                new BackgroundColorSpan(Color.rgb(159, 221, 255)), start, end,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        scrollToOffset(start, true);
     }
     private void pickFile() {
         // Explicit chooser lists installed activities that support returning a file URI.
@@ -664,7 +667,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     chosenVoiceName = getPreferences(0).getString(voicePreferenceKey(""), "");
                     getPreferences(0).edit().remove("selected_tts_engine").apply();
                     initializeEngine("");
-                } else toast("기본 음성 엔진을 시작하지 못했습니다.");
+                } else {
+                    toast("TTS 초기화 실패: 기기 TTS 음성 데이터와 기본 엔진을 확인해 주세요.");
+                }
                 return;
             }
             selectedEnginePackage = requestedPackage == null ? "" : requestedPackage;
@@ -689,28 +694,40 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
 
+    private void openSystemTtsSettings() {
+        try { startActivity(new Intent("com.android.settings.TTS_SETTINGS")); }
+        catch (ActivityNotFoundException ex) {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS)); }
+            catch (ActivityNotFoundException ignored) { toast("휴대폰 설정에서 '텍스트 읽어주기'를 검색해 주세요."); }
+        }
+    }
+
     private void showVoiceSettings() {
         String active = selectedEnginePackage.isEmpty() ? "휴대폰 기본 음성 엔진" : selectedEnginePackage;
         new AlertDialog.Builder(this)
                 .setTitle("음성 설정")
                 .setMessage("현재 엔진: " + active + "\n선택한 음성: "
                         + (chosenVoiceName.isEmpty() ? "기본 한국어 음성" : chosenVoiceName))
-                .setItems(new String[]{"음성 엔진 선택", "한국어 음성 선택 · 미리 듣기"}, (d, which) -> {
+                .setItems(new String[]{"음성 엔진 선택", "한국어 음성 선택 · 미리 듣기", "휴대폰 TTS 설정 열기"}, (d, which) -> {
                     if (which == 0) showEnginePicker();
-                    else showVoicePicker();
+                    else if (which == 1) showVoicePicker();
+                    else openSystemTtsSettings();
                 })
                 .setNegativeButton("닫기", null).show();
     }
 
     private void showEnginePicker() {
-        if (tts == null || !ready) {
-            toast("음성 엔진을 준비 중입니다.");
+        if (tts == null) {
+            toast("TTS 엔진을 시작하지 못했습니다. 휴대폰의 TTS 설정을 확인해 주세요.");
+            openSystemTtsSettings();
             return;
         }
-        List<TextToSpeech.EngineInfo> installed = tts.getEngines();
+        List<TextToSpeech.EngineInfo> installed;
+        try { installed = tts.getEngines(); }
+        catch (Exception ex) { toast("설치된 음성 엔진 목록을 불러올 수 없습니다."); return; }
         ArrayList<TextToSpeech.EngineInfo> engines = new ArrayList<>();
         if (installed != null) engines.addAll(installed);
-        Collections.sort(engines, (a, b) -> a.label.compareToIgnoreCase(b.label));
+        Collections.sort(engines, (a, b) -> String.valueOf(a.label).compareToIgnoreCase(String.valueOf(b.label)));
         String[] entries = new String[engines.size() + 1];
         entries[0] = "휴대폰 기본 음성 엔진";
         int selected = 0;
@@ -741,7 +758,9 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private ArrayList<Voice> installedKoreanVoices() {
         ArrayList<Voice> result = new ArrayList<>();
         if (tts == null || !ready) return result;
-        Set<Voice> all = tts.getVoices();
+        Set<Voice> all;
+        try { all = tts.getVoices(); }
+        catch (Exception ex) { toast("선택한 TTS 엔진에서 음성 목록을 조회할 수 없습니다."); return result; }
         if (all == null) return result;
         for (Voice v : all) {
             if (v != null && v.getLocale() != null
@@ -762,7 +781,10 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private void applySavedVoice() {
         if (!ready || tts == null || chosenVoiceName.isEmpty()) return;
         Voice voice = getVoiceByName(chosenVoiceName);
-        if (voice != null) tts.setVoice(voice);
+        if (voice != null) {
+            if (tts.setVoice(voice) != TextToSpeech.SUCCESS)
+                toast("저장한 음성을 적용할 수 없습니다. 음성 설정에서 다시 선택해 주세요.");
+        }
         else {
             chosenVoiceName = "";
             getPreferences(0).edit().remove(voicePreferenceKey(selectedEnginePackage)).apply();
@@ -786,7 +808,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             new AlertDialog.Builder(this)
                     .setTitle("한국어 음성이 없습니다")
                     .setMessage("휴대폰 설정의 텍스트 읽어주기(TTS)에서 한국어 음성을 설치하거나 음성 엔진을 변경해 주세요.")
-                    .setPositiveButton("확인", null)
+                    .setPositiveButton("TTS 설정 열기", (d, w) -> openSystemTtsSettings())
+                    .setNegativeButton("닫기", null)
                     .show();
             return;
         }
@@ -959,143 +982,142 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         readingHighlight = null; highlightStart = -1; highlightEnd = -1;
     }
 
-    // Pagination uses actual rendered font measurements rather than an arbitrary character count.
-    // A page corresponds to the number of full text lines that fit inside the reader viewport.
+    // The entire TXT remains a single vertically scrollable document.
+    // Page anchors are only navigation landmarks, spaced by one reader viewport.
+    // This keeps uninterrupted scrolling AND previous/next page buttons.
     private void rebuildPages(int desiredOffset) {
         if (body == null || contentScroll == null || pageLabel == null) return;
-        int viewportWidth = contentScroll.getWidth() - body.getPaddingLeft() - body.getPaddingRight();
-        int viewportHeight = contentScroll.getHeight() - body.getPaddingTop() - body.getPaddingBottom();
-        if (viewportWidth <= dp(40) || viewportHeight <= dp(40)) {
+        if (!fullText.contentEquals(body.getText())) {
+            clearHighlight();
+            displayedText = new SpannableString(fullText);
+            body.setText(displayedText, TextView.BufferType.SPANNABLE);
+            // TextView Layout still refers to the previous book until Android lays out
+            // the new text. Re-enter after layout rather than using stale offsets.
+            contentScroll.post(() -> rebuildPages(desiredOffset));
+            return;
+        }
+        if (contentScroll.getHeight() <= dp(40) || body.getLayout() == null) {
             if (!paginationPending) {
                 paginationPending = true;
-                contentScroll.post(() -> { paginationPending = false; rebuildPages(desiredOffset); });
+                contentScroll.post(() -> {paginationPending = false; rebuildPages(desiredOffset);});
             }
             return;
         }
-        pageStarts.clear(); pageStarts.add(0);
-        if (!fullText.isEmpty()) {
-            TextPaint paint = body.getPaint();
-            android.graphics.Paint.FontMetricsInt fm = paint.getFontMetricsInt();
-            int lineHeight = Math.max(1, (fm.descent - fm.ascent) + dp(3));
-            // A page has roughly 1.6 screenfuls of text: it can be scrolled
-            // vertically, but still has meaningful previous/next page boundaries.
-            int maxLines = Math.max(1, (int) Math.ceil((viewportHeight / (double) lineHeight) * 1.6));
-            int pos = 0, lines = 0, length = fullText.length();
-            while (pos < length) {
-                int lineEnd = pos;
-                while (lineEnd < length && fullText.charAt(lineEnd) != '\n') lineEnd++;
-                if (lineEnd == pos) {
-                    pos = Math.min(length, pos+1);
-                } else {
-                    int amount = paint.breakText(fullText, pos, lineEnd, true, viewportWidth, null);
-                    if (amount <= 0) amount = 1;
-                    int next = Math.min(lineEnd, pos+amount);
-                    // Avoid splitting surrogate pairs when possible.
-                    if (next < length && next > pos && Character.isHighSurrogate(fullText.charAt(next-1)) && Character.isLowSurrogate(fullText.charAt(next))) next--;
-                    if (next <= pos) next = Math.min(length, pos+amount);
-                    pos = next;
-                    if (pos == lineEnd && pos < length && fullText.charAt(pos) == '\n') pos++;
+        Layout layout = body.getLayout();
+        int availableHeight = Math.max(dp(60), contentScroll.getHeight() - body.getPaddingTop() - body.getPaddingBottom());
+        pageStarts.clear();
+        pageStarts.add(0);
+        int nextY = availableHeight;
+        int lastOffset = 0;
+        for (int line = 0; line < layout.getLineCount(); line++) {
+            int lineTop = layout.getLineTop(line);
+            if (lineTop >= nextY) {
+                int offset = layout.getLineStart(line);
+                if (offset > lastOffset && offset < fullText.length()) {
+                    pageStarts.add(offset);
+                    lastOffset = offset;
                 }
-                lines++;
-                if (lines >= maxLines && pos < length) {
-                    pageStarts.add(pos); lines = 0;
-                }
+                nextY = lineTop + availableHeight;
             }
         }
-        int offset = restoringVisiblePosition ? savedViewOffset : desiredOffset;
-        currentPage = pageForOffset(Math.min(Math.max(0,offset),fullText.length()));
-        renderPage();
         if (restoringVisiblePosition) {
-            final int oldScroll = savedViewScrollY;
-            contentScroll.post(() -> {
-                contentScroll.scrollTo(0, oldScroll);
-                restoringVisiblePosition = false;
-                saveVisiblePosition();
-            });
-        }
-        if (restoreScrollAfterReflow) {
+            final int target = savedViewOffset;
+            restoringVisiblePosition = false;
+            scrollToOffset(target, false);
+        } else if (restoreScrollAfterReflow) {
             restoreScrollAfterReflow = false;
-            final int target = reflowAnchor;
-            final int lineDelta = reflowLineOffset;
-            // Wait for the new TextView layout before translating character -> Y.
-            contentScroll.post(() -> {
-                if (body.getLayout() == null || pageStarts.isEmpty()) return;
-                int local = Math.max(0, Math.min(body.length(), target - pageStarts.get(currentPage)));
-                int line = body.getLayout().getLineForOffset(local);
-                contentScroll.scrollTo(0, Math.max(0, body.getLayout().getLineTop(line) + body.getPaddingTop() + lineDelta));
-                saveVisiblePosition();
-            });
+            scrollToOffset(reflowAnchor, false);
+        } else {
+            scrollToOffset(desiredOffset, false);
         }
+        currentPage = pageForOffset(visibleTextOffset());
+        updatePageLabel();
+        if (characterOffset >= 0 && characterOffset < fullText.length()) applyHighlight(characterOffset);
+        if (searchMatchStart >= 0) showSearchHighlight();
     }
     private int pageForOffset(int offset) {
-        int lo=0, hi=pageStarts.size()-1;
-        while (lo<=hi) {
-            int mid=(lo+hi)>>>1;
-            if (pageStarts.get(mid)<=offset) lo=mid+1; else hi=mid-1;
+        int lo = 0, hi = pageStarts.size() - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (pageStarts.get(mid) <= offset) lo = mid + 1;
+            else hi = mid - 1;
         }
-        return Math.max(0,hi);
+        return Math.max(0, hi);
     }
-    // Visible reading position is independent of the TextToSpeech characterOffset.
+    private void updatePageLabel() {
+        if (pageLabel != null) pageLabel.setText(String.format(Locale.KOREA,
+                "%d / %d", currentPage + 1, Math.max(1, pageStarts.size())));
+    }
+    private void scrollToOffset(int offset, boolean smooth) {
+        if (body == null || contentScroll == null) return;
+        final int target = Math.max(0, Math.min(offset, fullText.length()));
+        contentScroll.post(() -> {
+            Layout layout = body.getLayout();
+            if (layout == null) return;
+            int line = layout.getLineForOffset(Math.max(0, Math.min(target, body.length())));
+            int y = Math.max(0, layout.getLineTop(line) + body.getPaddingTop());
+            if (smooth) contentScroll.smoothScrollTo(0, y);
+            else contentScroll.scrollTo(0, y);
+            currentPage = pageForOffset(target);
+            updatePageLabel();
+        });
+    }
     private int visibleTextOffset() {
-        if (pageStarts.isEmpty() || body == null || body.getLayout() == null) return characterOffset;
+        if (body == null || body.getLayout() == null || contentScroll == null) return 0;
         Layout layout = body.getLayout();
         int y = Math.max(0, contentScroll.getScrollY() - body.getPaddingTop());
-        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight()-1)));
-        return Math.min(fullText.length(), pageStarts.get(currentPage) + layout.getLineStart(line));
+        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight() - 1)));
+        return Math.min(fullText.length(), layout.getLineStart(line));
     }
     private int visibleLineOffset() {
         if (body == null || body.getLayout() == null) return 0;
         Layout layout = body.getLayout();
         int y = Math.max(0, contentScroll.getScrollY() - body.getPaddingTop());
-        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight()-1)));
+        int line = layout.getLineForVertical(Math.min(y, Math.max(0, layout.getHeight() - 1)));
         return y - layout.getLineTop(line);
     }
     private void showPage(int page) {
-        if (pageStarts.isEmpty() || page<0 || page>=pageStarts.size()) return;
-        currentPage=page;
-        renderPage();
-        saveVisiblePosition();
-        // Turning a page is for browsing; it does NOT silently jump the audio bookmark.
+        if (pageStarts.isEmpty() || page < 0 || page >= pageStarts.size()) return;
+        currentPage = page;
+        updatePageLabel();
+        scrollToOffset(pageStarts.get(page), false);
+        // Browsing pages never changes the saved TTS bookmark.
     }
     private void renderPage() {
-        if (pageStarts.isEmpty()) pageStarts.add(0);
-        currentPage=Math.max(0,Math.min(currentPage,pageStarts.size()-1));
-        int start=pageStarts.get(currentPage);
-        int end=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
-        clearHighlight();
-        displayedText=new SpannableString(fullText.substring(start,end));
-        body.setText(displayedText,TextView.BufferType.SPANNABLE);
-        pageLabel.setText(String.format(Locale.KOREA,"%d / %d",currentPage+1,pageStarts.size()));
-        contentScroll.scrollTo(0,0);
-        if (!fullText.isEmpty() && characterOffset>=start && characterOffset<end)
-            applyHighlight(characterOffset);
-        showSearchHighlight();
+        // Kept as a navigation helper for older calls; never truncate the document.
+        if (pageStarts.isEmpty()) return;
+        scrollToOffset(pageStarts.get(Math.max(0, Math.min(currentPage, pageStarts.size()-1))), false);
     }
     private void highlightCurrentSentence(int offset) {
-        if (body == null || fullText.isEmpty() || pageStarts.isEmpty()) return;
-        offset = Math.min(Math.max(offset, 0), fullText.length()-1);
-        int page=pageForOffset(offset);
-        if (page!=currentPage) { currentPage=page; renderPage(); }
-        else applyHighlight(offset);
+        if (body == null || fullText.isEmpty()) return;
+        offset = Math.max(0, Math.min(offset, fullText.length() - 1));
+        applyHighlight(offset);
+        // Follow audio only while reading, not when manually browsing or reopening.
+        if (reading) {
+            int top = contentScroll.getScrollY();
+            Layout layout = body.getLayout();
+            if (layout != null) {
+                int y = layout.getLineTop(layout.getLineForOffset(offset)) + body.getPaddingTop();
+                if (y < top || y > top + contentScroll.getHeight() - dp(60))
+                    scrollToOffset(offset, false);
+            }
+        }
     }
     private void applyHighlight(int offset) {
-        if (pageStarts.isEmpty() || fullText.isEmpty()) return;
-        int absoluteStart=offset, absoluteEnd=offset;
-        while(absoluteStart>0 && !isSentenceBreak(fullText.charAt(absoluteStart-1))) absoluteStart--;
-        while(absoluteEnd<fullText.length() && !isSentenceBreak(fullText.charAt(absoluteEnd))) absoluteEnd++;
-        while(absoluteStart<absoluteEnd && Character.isWhitespace(fullText.charAt(absoluteStart))) absoluteStart++;
-        if (absoluteEnd<fullText.length() && fullText.charAt(absoluteEnd)!='\n') absoluteEnd++;
-        int pageStart=pageStarts.get(currentPage);
-        int pageEnd=currentPage+1<pageStarts.size()?pageStarts.get(currentPage+1):fullText.length();
-        int start=Math.max(0,absoluteStart-pageStart);
-        int end=Math.min(pageEnd,absoluteEnd)-pageStart;
-        if (start>=end || end>body.length()) return;
-        if (highlightStart==start && highlightEnd==end) return;
+        if (fullText.isEmpty() || !(body.getText() instanceof Spannable)) return;
+        int start = offset, end = offset;
+        while (start > 0 && !isSentenceBreak(fullText.charAt(start-1))) start--;
+        while (end < fullText.length() && !isSentenceBreak(fullText.charAt(end))) end++;
+        while (start < end && Character.isWhitespace(fullText.charAt(start))) start++;
+        if (end < fullText.length() && fullText.charAt(end) != '\n') end++;
+        if (start >= end || end > body.length()) return;
+        if (highlightStart == start && highlightEnd == end) return;
         clearHighlight();
-        if (!(body.getText() instanceof Spannable)) return;
         readingHighlight = new BackgroundColorSpan(Color.rgb(255,235,130));
-        ((Spannable)body.getText()).setSpan(readingHighlight,start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-        highlightStart=start;highlightEnd=end;
+        ((Spannable) body.getText()).setSpan(readingHighlight, start, end,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        highlightStart = start;
+        highlightEnd = end;
     }
     private boolean isSentenceBreak(char c) {
         return c == '\n' || c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？';
@@ -1107,7 +1129,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             int selection = Selection.getSelectionStart(body.getText());
             int selectionEnd = Selection.getSelectionEnd(body.getText());
             if (selection >= 0 && selectionEnd >= 0 && selection != selectionEnd && !pageStarts.isEmpty()) {
-                characterOffset = Math.min(fullText.length(), pageStarts.get(currentPage) + Math.min(selection, selectionEnd));
+                characterOffset = Math.min(fullText.length(), Math.min(selection, selectionEnd));
                 updateIndexFromOffset();
                 savePosition();
             }
@@ -1115,7 +1137,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         if(!ready) { toast("음성 엔진을 준비 중입니다."); return; }
         if(index>=chunks.size()) {
             index=0; characterOffset=0; savePosition();
-            if (!pageStarts.isEmpty()) { currentPage=0; renderPage(); }
+            // Starting the audio again does not reset the visible browsing position.
         }
         if (timerMode != 3 && remainingMs <= 0) resetTimer();
         reading=true;
@@ -1147,7 +1169,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         settleTimer();
         generation++; reading=false;
         if (!fullText.isEmpty() && characterOffset < fullText.length())
-            highlightCurrentSentence(characterOffset);
+            applyHighlight(characterOffset);
         updateTimerLabel(remainingMs);
         if(tts!=null) tts.stop();
         if(playButton!=null) playButton.setText("▶ 재생");
@@ -1156,7 +1178,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private void saveVisiblePosition() {
         if (currentFileKey.isEmpty() || fullText.isEmpty() || pageStarts.isEmpty() || contentScroll == null) return;
         getPreferences(0).edit()
-            .putInt(currentFileKey + "_view_offset", pageStarts.get(currentPage))
+            .putInt(currentFileKey + "_view_offset", visibleTextOffset())
             .putInt(currentFileKey + "_view_scroll", contentScroll.getScrollY())
             .apply();
     }
@@ -1181,7 +1203,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         updateStatus();
         if (scrollToPosition && !pageStarts.isEmpty()) {
             currentPage=pageForOffset(characterOffset);
-            renderPage();
+            scrollToOffset(characterOffset, false);
         }
     }
     private void updateStatus() {
